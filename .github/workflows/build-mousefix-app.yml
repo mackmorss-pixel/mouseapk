@@ -104,13 +104,13 @@ jobs:
                       p.edit().putInt("mode", mode).putInt("sens", s).apply();
                       String bin = getApplicationInfo().nativeLibraryDir + "/libmousefix.so";
                       String log = "/data/local/tmp/mousefix.log";
-                      run("pkill -f '[l]ibmousefix.so'; setsid '" + bin + "' " + mode + " " + sens[s]
+                      run("pkill -x libmousefix.so; setsid '" + bin + "' " + mode + " " + sens[s]
                               + " >" + log + " 2>&1 </dev/null & sleep 2; cat " + log);
                   });
                   box.addView(start);
                   Button stop = new Button(this);
                   stop.setText("หยุด");
-                  stop.setOnClickListener(v -> run("pkill -f '[l]ibmousefix.so'; echo stopped"));
+                  stop.setOnClickListener(v -> run("pkill -x libmousefix.so; echo stopped"));
                   box.addView(stop);
                   status = new TextView(this);
                   box.addView(status);
@@ -143,7 +143,7 @@ jobs:
                       } catch (Exception e) {
                           result = "ERROR: " + e;
                       }
-                      String text = result;
+                      String text = result.isEmpty() ? "ERROR: no output" : result;
                       runOnUiThread(() -> status.setText(text));
                   }).start();
               }
