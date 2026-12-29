@@ -1,0 +1,259 @@
+name: Build MouseFix App
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write source
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FILE
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'FILE'
+          android.useAndroidX=true
+          FILE
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'FILE'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'app.mousefix'
+              compileSdk 35
+              defaultConfig { applicationId 'app.mousefix'; minSdk 30; targetSdk 35; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              packaging { jniLibs { useLegacyPackaging true } }
+          }
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          FILE
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="MouseFix">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="${applicationId}.shizuku"
+                android:multiprocess="false" android:enabled="true" android:exported="true"
+                android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
+            </application>
+          </manifest>
+          FILE
+          mkdir -p "$(dirname app/src/main/java/app/mousefix/MainActivity.java)"
+          cat > app/src/main/java/app/mousefix/MainActivity.java <<'FILE'
+          package app.mousefix;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.widget.*;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.lang.reflect.Method;
+          import rikka.shizuku.Shizuku;
+
+          public class MainActivity extends Activity {
+              private final CheckBox[] checks = new CheckBox[3];
+              private final float[] sens = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
+              private Spinner spin;
+              private TextView status;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 96, 48, 48);
+                  String[] names = {"สลับแกน X/Y", "กลับทิศ ซ้าย-ขวา", "กลับทิศ บน-ล่าง"};
+                  for (int i = 0; i < 3; i++) {
+                      checks[i] = new CheckBox(this);
+                      checks[i].setText(names[i]);
+                      checks[i].setChecked((p.getInt("mode", 7) & (1 << i)) != 0);
+                      box.addView(checks[i]);
+                  }
+                  String[] labels = new String[sens.length];
+                  for (int i = 0; i < sens.length; i++) labels[i] = "ความไว " + sens[i] + "x";
+                  spin = new Spinner(this);
+                  spin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+                  spin.setSelection(p.getInt("sens", 2));
+                  box.addView(spin);
+                  Button start = new Button(this);
+                  start.setText("เริ่ม");
+                  start.setOnClickListener(v -> {
+                      int mode = 0;
+                      for (int i = 0; i < 3; i++) if (checks[i].isChecked()) mode |= 1 << i;
+                      int s = spin.getSelectedItemPosition();
+                      p.edit().putInt("mode", mode).putInt("sens", s).apply();
+                      String bin = getApplicationInfo().nativeLibraryDir + "/libmousefix.so";
+                      String log = "/data/local/tmp/mousefix.log";
+                      run("pkill -f '[l]ibmousefix.so'; setsid '" + bin + "' " + mode + " " + sens[s]
+                              + " >" + log + " 2>&1 </dev/null & sleep 2; cat " + log);
+                  });
+                  box.addView(start);
+                  Button stop = new Button(this);
+                  stop.setText("หยุด");
+                  stop.setOnClickListener(v -> run("pkill -f '[l]ibmousefix.so'; echo stopped"));
+                  box.addView(stop);
+                  status = new TextView(this);
+                  box.addView(status);
+                  setContentView(box);
+              }
+
+              private void run(String cmd) {
+                  if (!Shizuku.pingBinder()) {
+                      status.setText("เปิด Shizuku แล้วกด Start ในแอปนั้นก่อน");
+                      return;
+                  }
+                  if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                      Shizuku.requestPermission(1);
+                      status.setText("กดอนุญาต แล้วกดปุ่มอีกครั้ง");
+                      return;
+                  }
+                  status.setText("...");
+                  new Thread(() -> {
+                      String result;
+                      try {
+                          Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+                          m.setAccessible(true);
+                          Process proc = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+                          BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()));
+                          StringBuilder out = new StringBuilder();
+                          String line;
+                          while ((line = r.readLine()) != null) out.append(line).append('\n');
+                          proc.waitFor();
+                          result = out.toString();
+                      } catch (Exception e) {
+                          result = "ERROR: " + e;
+                      }
+                      String text = result;
+                      runOnUiThread(() -> status.setText(text));
+                  }).start();
+              }
+          }
+          FILE
+          mkdir -p "$(dirname mousefix.c)"
+          cat > mousefix.c <<'FILE'
+          #include <fcntl.h>
+          #include <linux/input.h>
+          #include <linux/uinput.h>
+          #include <poll.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/ioctl.h>
+          #include <unistd.h>
+
+          #define NAME "MouseFix Virtual Mouse"
+          #define HAS(a, b) (((a)[(b) / 8] >> ((b) % 8)) & 1)
+
+          static int out;
+
+          static void emit(int type, int code, int value) {
+              struct input_event e;
+              memset(&e, 0, sizeof e);
+              e.type = type; e.code = code; e.value = value;
+              if (write(out, &e, sizeof e) != sizeof e) exit(1);
+          }
+
+          static int is_mouse(int fd) {
+              unsigned char rel[(REL_MAX + 8) / 8] = {0}, key[(KEY_MAX + 8) / 8] = {0};
+              char name[128] = {0};
+              ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
+              ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
+              ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key);
+              return strcmp(name, NAME) && HAS(rel, REL_X) && HAS(rel, REL_Y) && HAS(key, BTN_LEFT);
+          }
+
+          int main(int argc, char **argv) {
+              int mode = argc > 1 ? atoi(argv[1]) : 7;
+              float sens = argc > 2 ? atof(argv[2]) : 1;
+              struct pollfd in[8];
+              int n = 0;
+              for (int i = 0; i < 64 && n < 8; i++) {
+                  char path[32];
+                  snprintf(path, sizeof path, "/dev/input/event%d", i);
+                  int fd = open(path, O_RDONLY);
+                  if (fd < 0) continue;
+                  if (is_mouse(fd)) { in[n].fd = fd; in[n].events = POLLIN; n++; }
+                  else close(fd);
+              }
+              if (!n) { puts("ERROR: no mouse found"); return 1; }
+
+              out = open("/dev/uinput", O_WRONLY);
+              if (out < 0) { perror("ERROR: /dev/uinput"); return 1; }
+              ioctl(out, UI_SET_EVBIT, EV_KEY);
+              ioctl(out, UI_SET_EVBIT, EV_REL);
+              for (int b = BTN_LEFT; b <= BTN_TASK; b++) ioctl(out, UI_SET_KEYBIT, b);
+              int rels[] = {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, 11, 12}; /* 11, 12 = hi-res wheel */
+              for (int i = 0; i < 6; i++) ioctl(out, UI_SET_RELBIT, rels[i]);
+              struct uinput_user_dev dev;
+              memset(&dev, 0, sizeof dev);
+              strcpy(dev.name, NAME);
+              dev.id.bustype = BUS_USB; dev.id.vendor = 0x1234; dev.id.product = 0x5678;
+              if (write(out, &dev, sizeof dev) != sizeof dev || ioctl(out, UI_DEV_CREATE) < 0) {
+                  perror("ERROR: create mouse"); return 1;
+              }
+              sleep(1);
+              for (int i = 0; i < n; i++)
+                  if (ioctl(in[i].fd, EVIOCGRAB, 1) < 0) { perror("ERROR: grab"); return 1; }
+              puts("OK: running");
+              fflush(stdout);
+
+              int dx = 0, dy = 0;
+              float rx = 0, ry = 0;
+              while (poll(in, n, -1) > 0) {
+                  for (int i = 0; i < n; i++) {
+                      if (!in[i].revents) continue;
+                      struct input_event e;
+                      if (read(in[i].fd, &e, sizeof e) != sizeof e) return 0; /* unplugged */
+                      if (e.type == EV_REL && e.code == REL_X) dx += e.value;
+                      else if (e.type == EV_REL && e.code == REL_Y) dy += e.value;
+                      else if (e.type == EV_REL || e.type == EV_KEY) emit(e.type, e.code, e.value);
+                      else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                          float x = (mode & 1) ? dy : dx, y = (mode & 1) ? dx : dy;
+                          rx += ((mode & 2) ? -x : x) * sens;
+                          ry += ((mode & 4) ? -y : y) * sens;
+                          if ((int)rx) emit(EV_REL, REL_X, (int)rx);
+                          if ((int)ry) emit(EV_REL, REL_Y, (int)ry);
+                          rx -= (int)rx; ry -= (int)ry;
+                          dx = dy = 0;
+                          emit(EV_SYN, SYN_REPORT, 0);
+                      }
+                  }
+              }
+              return 0;
+          }
+          FILE
+
+      - name: Compile mouse driver
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for pair in arm64-v8a:aarch64-linux-android30 armeabi-v7a:armv7a-linux-androideabi30; do
+            dir="app/src/main/jniLibs/${pair%:*}"
+            mkdir -p "$dir"
+            "$BIN/${pair#*:}-clang" -O2 -Wall -o "$dir/libmousefix.so" mousefix.c
+          done
+      - name: Build APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mousefix-app
+          path: app/build/outputs/apk/debug/*.apk
