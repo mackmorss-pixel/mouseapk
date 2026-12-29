@@ -1,0 +1,132 @@
+name: Build Moonlight MouseFix
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: moonlight-stream/moonlight-android
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Patch mouse axes
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          base = pathlib.Path('app/src/main/java/com/limelight')
+          game = base / 'Game.java'
+          src = game.read_text()
+
+          src, a = re.subn(r'\bconn\.sendMouseMove\(', 'MouseFix.move(Game.this, conn, ', src)
+          src, b = re.subn(r'\bconn\.sendMouseMoveAsMousePosition\(', 'MouseFix.moveAsPosition(Game.this, conn, ', src)
+          if a + b == 0:
+              sys.exit('ERROR: mouse calls not found in Game.java')
+          game.write_text(src)
+
+          pc = base / 'PcView.java'
+          menu, n = re.subn(r'(super\.onCreate\(savedInstanceState\);)', r'\1 MouseFix.showSettings(this);', pc.read_text(), count=1)
+          if n != 1:
+              sys.exit('ERROR: PcView.onCreate not found')
+          pc.write_text(menu)
+
+          (base / 'MouseFix.java').write_text('''package com.limelight;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.widget.ArrayAdapter;
+          import android.widget.CheckBox;
+          import android.widget.LinearLayout;
+          import android.widget.Spinner;
+          import com.limelight.nvstream.NvConnection;
+
+          final class MouseFix {
+              // bit 0 = swap X/Y, bit 1 = invert X, bit 2 = invert Y
+              private static final int DEFAULT_MODE = 7;
+              private static final float[] SENS = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
+              private static float restX, restY;
+
+              private static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("mousefix", Context.MODE_PRIVATE);
+              }
+
+              private static short[] apply(Context c, short dx, short dy) {
+                  SharedPreferences p = prefs(c);
+                  int mode = p.getInt("mode", DEFAULT_MODE);
+                  float s = SENS[p.getInt("sens", 2)];
+                  float x = (mode & 1) != 0 ? dy : dx;
+                  float y = (mode & 1) != 0 ? dx : dy;
+                  if ((mode & 2) != 0) x = -x;
+                  if ((mode & 4) != 0) y = -y;
+                  restX += x * s;
+                  restY += y * s;
+                  short ox = (short) restX, oy = (short) restY;
+                  restX -= ox;
+                  restY -= oy;
+                  return new short[] {ox, oy};
+              }
+
+              static void move(Context c, NvConnection conn, short dx, short dy) {
+                  short[] m = apply(c, dx, dy);
+                  conn.sendMouseMove(m[0], m[1]);
+              }
+
+              static void moveAsPosition(Context c, NvConnection conn, short dx, short dy, short w, short h) {
+                  short[] m = apply(c, dx, dy);
+                  conn.sendMouseMoveAsMousePosition(m[0], m[1], w, h);
+              }
+
+              private static boolean shown;
+
+              // Shown once each time the app is opened
+              static void showSettings(Activity a) {
+                  if (shown) return;
+                  shown = true;
+                  SharedPreferences p = prefs(a);
+                  int mode = p.getInt("mode", DEFAULT_MODE);
+                  String[] names = {"สลับแกน X/Y", "กลับทิศ ซ้าย-ขวา", "กลับทิศ บน-ล่าง"};
+                  LinearLayout box = new LinearLayout(a);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 24, 48, 0);
+                  CheckBox[] checks = new CheckBox[3];
+                  for (int i = 0; i < 3; i++) {
+                      checks[i] = new CheckBox(a);
+                      checks[i].setText(names[i]);
+                      checks[i].setChecked((mode & (1 << i)) != 0);
+                      box.addView(checks[i]);
+                  }
+                  String[] labels = new String[SENS.length];
+                  for (int i = 0; i < SENS.length; i++) labels[i] = "ความไว " + SENS[i] + "x";
+                  Spinner spin = new Spinner(a);
+                  spin.setAdapter(new ArrayAdapter<>(a, android.R.layout.simple_spinner_dropdown_item, labels));
+                  spin.setSelection(p.getInt("sens", 2));
+                  box.addView(spin);
+                  new AlertDialog.Builder(a)
+                      .setTitle("ตั้งค่าเมาส์")
+                      .setView(box)
+                      .setPositiveButton("ตกลง", (d, w) -> {
+                          int m = 0;
+                          for (int i = 0; i < 3; i++) if (checks[i].isChecked()) m |= 1 << i;
+                          p.edit().putInt("mode", m).putInt("sens", spin.getSelectedItemPosition()).apply();
+                      })
+                      .show();
+              }
+          }
+          ''')
+          print('patched calls:', a, b)
+          PY
+
+      - name: Build APK
+        run: ./gradlew assembleNonRootDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moonlight-mousefix-apk
+          path: app/build/outputs/apk/nonRoot/debug/*.apk
