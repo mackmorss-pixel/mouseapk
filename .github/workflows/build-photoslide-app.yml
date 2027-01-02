@@ -1,0 +1,339 @@
+name: Build PhotoSlide App
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Write source
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FILE
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'FILE'
+          android.useAndroidX=true
+          FILE
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'FILE'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'app.photoslide'
+              compileSdk 35
+              defaultConfig { applicationId 'app.photoslide'; minSdk 28; targetSdk 35; versionCode 1; versionName '1.0' }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies { implementation 'androidx.recyclerview:recyclerview:1.3.2' }
+          FILE
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="PhotoSlide" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".SlideActivity" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"/>
+            </application>
+          </manifest>
+          FILE
+          mkdir -p "$(dirname app/src/main/java/app/photoslide/MainActivity.java)"
+          cat > app/src/main/java/app/photoslide/MainActivity.java <<'FILE'
+          package app.photoslide;
+
+          import android.app.Activity;
+          import android.content.*;
+          import android.database.Cursor;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.provider.DocumentsContract.Document;
+          import android.view.*;
+          import android.widget.*;
+          import androidx.recyclerview.widget.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          public class MainActivity extends Activity {
+              static class Item { Uri uri; String name; long date; }
+              static final List<Item> items = new ArrayList<>();
+              private final ExecutorService pool = Executors.newFixedThreadPool(3);
+              private SharedPreferences prefs;
+              private Spinner spin;
+              private Adapter adapter;
+              private String folder;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setFitsSystemWindows(true);
+                  Button pick = new Button(this);
+                  pick.setText("เลือกโฟลเดอร์");
+                  pick.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1));
+                  spin = new Spinner(this);
+                  String[] modes = {"ชื่อ A → Z", "ชื่อ Z → A", "ใหม่ → เก่า", "เก่า → ใหม่", "จัดลำดับเอง (กดค้างแล้วลาก)"};
+                  spin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, modes));
+                  spin.setSelection(prefs.getInt("sort", 0));
+                  Button play = new Button(this);
+                  play.setText("▶ เริ่มสไลด์");
+                  play.setOnClickListener(v -> show(0));
+                  RecyclerView list = new RecyclerView(this);
+                  list.setLayoutManager(new LinearLayoutManager(this));
+                  adapter = new Adapter();
+                  list.setAdapter(adapter);
+                  box.addView(pick);
+                  box.addView(spin);
+                  box.addView(play);
+                  box.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+                  setContentView(box);
+
+                  new ItemTouchHelper(new ItemTouchHelper.SimpleCallback(ItemTouchHelper.UP | ItemTouchHelper.DOWN, 0) {
+                      @Override
+                      public boolean onMove(RecyclerView r, RecyclerView.ViewHolder a, RecyclerView.ViewHolder c) {
+                          int from = a.getBindingAdapterPosition(), to = c.getBindingAdapterPosition();
+                          items.add(to, items.remove(from));
+                          adapter.notifyItemMoved(from, to);
+                          return true;
+                      }
+                      @Override
+                      public void onSwiped(RecyclerView.ViewHolder h, int d) {}
+                      @Override
+                      public void clearView(RecyclerView r, RecyclerView.ViewHolder h) {
+                          super.clearView(r, h);
+                          StringBuilder s = new StringBuilder();
+                          for (Item i : items) s.append(i.name).append('\n');
+                          prefs.edit().putString("order:" + folder, s.toString()).putInt("sort", 4).apply();
+                          spin.setSelection(4);
+                          adapter.notifyDataSetChanged();
+                      }
+                  }).attachToRecyclerView(list);
+
+                  spin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override
+                      public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          prefs.edit().putInt("sort", pos).apply();
+                          sort();
+                      }
+                      @Override
+                      public void onNothingSelected(AdapterView<?> p) {}
+                  });
+                  folder = prefs.getString("folder", null);
+                  if (folder != null) load();
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK || data == null) return;
+                  getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  folder = data.getData().toString();
+                  prefs.edit().putString("folder", folder).apply();
+                  load();
+              }
+
+              private void load() {
+                  items.clear();
+                  try {
+                      Uri tree = Uri.parse(folder);
+                      Uri kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                      String[] cols = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+                              Document.COLUMN_MIME_TYPE, Document.COLUMN_LAST_MODIFIED};
+                      try (Cursor c = getContentResolver().query(kids, cols, null, null, null)) {
+                          while (c.moveToNext()) {
+                              if (c.getString(2) == null || !c.getString(2).startsWith("image/")) continue;
+                              Item i = new Item();
+                              i.uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0));
+                              i.name = c.getString(1);
+                              i.date = c.getLong(3);
+                              items.add(i);
+                          }
+                      }
+                  } catch (Exception e) {
+                      Toast.makeText(this, "เปิดโฟลเดอร์ไม่ได้ ให้เลือกใหม่", Toast.LENGTH_LONG).show();
+                  }
+                  sort();
+              }
+
+              // Natural order: 2.jpg comes before 10.jpg
+              static int natural(String a, String b) {
+                  int i = 0, j = 0;
+                  while (i < a.length() && j < b.length()) {
+                      if (Character.isDigit(a.charAt(i)) && Character.isDigit(b.charAt(j))) {
+                          int s = i, t = j;
+                          while (i < a.length() && Character.isDigit(a.charAt(i))) i++;
+                          while (j < b.length() && Character.isDigit(b.charAt(j))) j++;
+                          int r = new java.math.BigInteger(a.substring(s, i)).compareTo(new java.math.BigInteger(b.substring(t, j)));
+                          if (r != 0) return r;
+                      } else {
+                          int r = Character.compare(Character.toLowerCase(a.charAt(i++)), Character.toLowerCase(b.charAt(j++)));
+                          if (r != 0) return r;
+                      }
+                  }
+                  return (a.length() - i) - (b.length() - j);
+              }
+
+              private void sort() {
+                  int mode = prefs.getInt("sort", 0);
+                  Comparator<Item> byName = (a, b) -> natural(a.name, b.name);
+                  Comparator<Item> byDate = Comparator.comparingLong(i -> i.date);
+                  items.sort(mode == 1 ? byName.reversed() : mode == 2 ? byDate.reversed() : mode == 3 ? byDate : byName);
+                  if (mode == 4) {
+                      List<String> order = Arrays.asList(prefs.getString("order:" + folder, "").split("\n"));
+                      Map<String, Integer> rank = new HashMap<>();
+                      for (int k = 0; k < order.size(); k++) rank.put(order.get(k), k);
+                      items.sort(Comparator.comparingInt(i -> rank.getOrDefault(i.name, Integer.MAX_VALUE)));
+                  }
+                  adapter.notifyDataSetChanged();
+              }
+
+              private void show(int index) {
+                  if (items.isEmpty()) {
+                      Toast.makeText(this, "ยังไม่มีรูปภาพ", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  startActivity(new Intent(this, SlideActivity.class).putExtra("index", index));
+              }
+
+              class Holder extends RecyclerView.ViewHolder {
+                  final ImageView image = new ImageView(MainActivity.this);
+                  final TextView text = new TextView(MainActivity.this);
+                  Holder(LinearLayout row) {
+                      super(row);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.setPadding(16, 8, 16, 8);
+                      text.setPadding(24, 0, 0, 0);
+                      row.addView(image, 160, 160);
+                      row.addView(text);
+                      row.setOnClickListener(v -> show(getBindingAdapterPosition()));
+                  }
+              }
+
+              class Adapter extends RecyclerView.Adapter<Holder> {
+                  @Override
+                  public Holder onCreateViewHolder(ViewGroup parent, int type) {
+                      LinearLayout row = new LinearLayout(MainActivity.this);
+                      row.setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
+                      return new Holder(row);
+                  }
+                  @Override
+                  public void onBindViewHolder(Holder h, int pos) {
+                      Item item = items.get(pos);
+                      h.text.setText((pos + 1) + ". " + item.name);
+                      h.image.setImageDrawable(null);
+                      h.image.setTag(item.uri);
+                      pool.execute(() -> {
+                          Bitmap bm = decode(getContentResolver(), item.uri, 200);
+                          h.image.post(() -> { if (item.uri.equals(h.image.getTag())) h.image.setImageBitmap(bm); });
+                      });
+                  }
+                  @Override
+                  public int getItemCount() { return items.size(); }
+              }
+
+              // ImageDecoder applies the EXIF rotation by itself
+              static Bitmap decode(ContentResolver cr, Uri uri, int max) {
+                  try {
+                      return ImageDecoder.decodeBitmap(ImageDecoder.createSource(cr, uri), (d, info, src) -> {
+                          int big = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
+                          d.setTargetSampleSize(Math.max(1, big / max));
+                      });
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+          }
+          FILE
+          mkdir -p "$(dirname app/src/main/java/app/photoslide/SlideActivity.java)"
+          cat > app/src/main/java/app/photoslide/SlideActivity.java <<'FILE'
+          package app.photoslide;
+
+          import android.app.Activity;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.widget.ImageView;
+
+          public class SlideActivity extends Activity {
+              private ImageView view;
+              private int index;
+              private float downX;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (MainActivity.items.isEmpty()) { finish(); return; }
+                  index = Math.max(0, b != null ? b.getInt("index") : getIntent().getIntExtra("index", 0));
+                  Window w = getWindow();
+                  w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  WindowManager.LayoutParams lp = w.getAttributes();
+                  // draw into the notch area
+                  lp.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30
+                          ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                          : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  w.setAttributes(lp);
+                  view = new ImageView(this);
+                  view.setBackgroundColor(Color.BLACK);
+                  view.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  view.setOnTouchListener((v, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) downX = e.getX();
+                      return false;
+                  });
+                  view.setOnClickListener(v -> move(downX < v.getWidth() / 2f ? -1 : 1));
+                  view.setOnLongClickListener(v -> {
+                      view.setScaleType(view.getScaleType() == ImageView.ScaleType.FIT_CENTER
+                              ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
+                      return true;
+                  });
+                  setContentView(view);
+                  move(0);
+              }
+
+              private void move(int step) {
+                  int next = index + step;
+                  if (next < 0 || next >= MainActivity.items.size()) return;
+                  index = next;
+                  int max = Math.max(getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
+                  new Thread(() -> {
+                      Bitmap bm = MainActivity.decode(getContentResolver(), MainActivity.items.get(next).uri, max);
+                      runOnUiThread(() -> { if (index == next) view.setImageBitmap(bm); });
+                  }).start();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if (focus) getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle b) {
+                  super.onSaveInstanceState(b);
+                  b.putInt("index", index);
+              }
+          }
+          FILE
+      - name: Build APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photoslide-app
+          path: app/build/outputs/apk/debug/*.apk
